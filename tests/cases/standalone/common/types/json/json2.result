@@ -42,6 +42,14 @@ admin flush_table('json2_table');
 | 0                                |
 +----------------------------------+
 
+admin compact_table('json2_table', 'swcs', '86400');
+
++-----------------------------------------------------+
+| ADMIN compact_table('json2_table', 'swcs', '86400') |
++-----------------------------------------------------+
+| 0                                                   |
++-----------------------------------------------------+
+
 insert into json2_table
 values (7, '{"a": {"b": "s7"}, "c": [1], "d": [{"e": {"g": -0.7}}]}'),
        (8, '{"a": {"b": 8}, "c": "s8"}');
@@ -109,6 +117,23 @@ select j.a.b from json2_table order by ts;
 | 10                                  |
 +-------------------------------------+
 
+select j.a, j.a.x from json2_table order by ts;
+
++--------------------------------------------------+----------------------------------------------------+
+| json_get(json2_table.j,Utf8("a"),Utf8View(NULL)) | json_get(json2_table.j,Utf8("a.x"),Utf8View(NULL)) |
++--------------------------------------------------+----------------------------------------------------+
+| {"b":1,"x":null}                                 |                                                    |
+| {"b":-2,"x":null}                                |                                                    |
+| {"b":3,"x":null}                                 |                                                    |
+| {"b":-4,"x":null}                                |                                                    |
+| {"b":null,"x":null}                              |                                                    |
+|                                                  |                                                    |
+| {"b":"s7","x":null}                              |                                                    |
+| {"b":8,"x":null}                                 |                                                    |
+| {"b":null,"x":true}                              | true                                               |
+| {"b":10,"x":null}                                |                                                    |
++--------------------------------------------------+----------------------------------------------------+
+
 select j.c, j.y from json2_table order by ts;
 
 +-----------------------------------+-----------------------------------+
@@ -125,6 +150,44 @@ select j.c, j.y from json2_table order by ts;
 | s9                                |                                   |
 |                                   | false                             |
 +-----------------------------------+-----------------------------------+
+
+select j from json2_table order by ts;
+
+Error: 3001(EngineExecuteQuery), Invalid argument error: column types must match schema types, expected Struct() but found Struct("a": Struct("b": Binary, "x": Boolean), "c": Binary, "d": List(Struct("e": Struct("f": Float64, "g": Float64))), "y": Boolean) at column index 0
+
+select * from json2_table order by ts;
+
+Error: 3001(EngineExecuteQuery), Invalid argument error: column types must match schema types, expected Struct() but found Struct("a": Struct("b": Binary, "x": Boolean), "c": Binary, "d": List(Struct("e": Struct("f": Float64, "g": Float64))), "y": Boolean) at column index 1
+
+select j.a.b + 1 from json2_table order by ts;
+
++------------------------------------------------------------+
+| json_get(json2_table.j,Utf8("a.b"),Int64(NULL)) + Int64(1) |
++------------------------------------------------------------+
+| 2                                                          |
+| -1                                                         |
+| 4                                                          |
+| -3                                                         |
+|                                                            |
+|                                                            |
+|                                                            |
+| 9                                                          |
+|                                                            |
+| 11                                                         |
++------------------------------------------------------------+
+
+select abs(j.a.b) from json2_table order by ts;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: Function 'abs' expects NativeType::Numeric but received NativeType::String No function matches the given name and argument types 'abs(Utf8View)'. You might need to add explicit type casts.
+	Candidate functions:
+	abs(Numeric(1))
+
+-- "j.c" is of type "String", "abs" is expected to be all "null"s.
+select abs(j.c) from json2_table order by ts;
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: Function 'abs' expects NativeType::Numeric but received NativeType::String No function matches the given name and argument types 'abs(Utf8View)'. You might need to add explicit type casts.
+	Candidate functions:
+	abs(Numeric(1))
 
 select j.d from json2_table order by ts;
 

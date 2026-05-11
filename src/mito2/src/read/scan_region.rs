@@ -27,6 +27,7 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_telemetry::tracing::Instrument;
 use common_telemetry::{debug, error, tracing, warn};
 use common_time::range::TimestampRange;
+use datafusion::parquet::arrow::parquet_to_arrow_schema;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::Column;
 use datafusion_expr::Expr;
@@ -37,6 +38,7 @@ use datatypes::schema::Schema;
 use datatypes::schema::ext::ArrowSchemaExt;
 use datatypes::types::json_type::JsonNativeType;
 use futures::StreamExt;
+use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use partition::expr::PartitionExpr;
 use smallvec::SmallVec;
 use snafu::ResultExt;
@@ -51,9 +53,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::access_layer::AccessLayerRef;
-use crate::cache::CacheStrategy;
+use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
-use crate::error::{InvalidPartitionExprSnafu, Result};
+use crate::error::{InvalidMetaSnafu, InvalidPartitionExprSnafu, Result};
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
 use crate::memtable::{MemtableRange, RangesOptions};
@@ -83,7 +85,8 @@ use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBui
 #[cfg(feature = "vector_index")]
 use crate::sst::index::vector_index::applier::{VectorIndexApplier, VectorIndexApplierRef};
 use crate::sst::parquet::file_range::PreFilterMode;
-use crate::sst::parquet::reader::ReaderMetrics;
+use crate::sst::parquet::metadata::MetadataLoader;
+use crate::sst::parquet::reader::{MetadataCacheMetrics, ReaderMetrics};
 
 #[cfg(feature = "vector_index")]
 const VECTOR_INDEX_OVERFETCH_MULTIPLIER: usize = 2;
@@ -743,6 +746,20 @@ fn concretize_json_types(
         return;
     }
 
+    // let memtable_schemas = input
+    //     .memtables
+    //     .iter()
+    //     .filter_map(|mem| mem.record_batch_schema())
+    //     .collect::<Vec<_>>();
+    // let parquet_schemas = input.collect_parquet_record_batch_schemas().await?;
+    // if memtable_schemas.is_empty()
+    //     && parquet_schemas.is_empty()
+    //     // TODO(LFC): If we can concrete json2 type solely by query-driven hint, we can skip data-driven concretize.
+    //     && input.json2_column_types.is_empty()
+    // {
+    //     return Ok(input);
+    // }
+
     let mut column_schemas = output_schema.column_schemas().to_vec();
     for (idx, column_schema) in column_schemas.iter_mut().enumerate() {
         if !is_json_extension_type(&output_arrow_schema.fields()[idx]) {
@@ -751,6 +768,18 @@ fn concretize_json_types(
         let Some(json_type) = json_type_hint.get(&column_schema.name) else {
             continue;
         };
+
+        // for schema in &memtable_schemas {
+        //     if let Some((_, field)) = schema.column_with_name(&column_schema.name) {
+        //         merge_json_type_candidate(&mut merged, field.data_type());
+        //     }
+        // }
+        // for schema in parquet_schemas.iter() {
+        //     if let Some((_, field)) = schema.as_ref().column_with_name(&column_schema.name) {
+        //         merge_json_type_candidate(&mut merged, field.data_type());
+        //     }
+        // }
+
         column_schema.data_type = ConcreteDataType::from(json_type);
     }
 
@@ -759,6 +788,42 @@ fn concretize_json_types(
         output_schema.version(),
     ));
     mapper.with_output_schema(output_schema);
+}
+
+// fn merge_json_type_candidate(merged: &mut Option<ArrowDataType>, candidate: &ArrowDataType) {
+//     match merged {
+//         Some(current) => {
+//             *current = json_type::merge_as_json_type(current, candidate).into_owned();
+//         }
+//         None => {
+//             *merged = Some(candidate.clone());
+//         }
+//     }
+// }
+
+async fn read_or_load_parquet_metadata(
+    file: &FileHandle,
+    access_layer: &AccessLayerRef,
+    cache_strategy: &CacheStrategy,
+) -> Result<Arc<ParquetMetaData>> {
+    let mut metrics = MetadataCacheMetrics::default();
+    if let Some(metadata) = cache_strategy
+        .get_sst_meta_data(file.file_id(), &mut metrics, PageIndexPolicy::default())
+        .await
+    {
+        return Ok(metadata.parquet_metadata());
+    }
+
+    let file_path = file.file_path(access_layer.table_dir(), access_layer.path_type());
+    let file_size = file.meta_ref().file_size;
+    let metadata = MetadataLoader::new(access_layer.object_store().clone(), &file_path, file_size)
+        .load(&mut metrics)
+        .await
+        .and_then(|x| CachedSstMeta::try_new(&file_path, x))
+        .map(Arc::new)?;
+    cache_strategy.put_sst_meta_data(file.file_id(), metadata.clone());
+
+    Ok(metadata.parquet_metadata())
 }
 
 /// Returns true if the time range of a SST `file` matches the `predicate`.
@@ -1268,6 +1333,36 @@ impl ScanInput {
         }
 
         pre_filter_mode(self.append_mode, self.merge_mode)
+    }
+
+    #[expect(unused)]
+    pub(crate) async fn collect_parquet_record_batch_schemas(
+        &self,
+    ) -> Result<Vec<datatypes::arrow::datatypes::SchemaRef>> {
+        let mut schemas = Vec::with_capacity(self.files.len());
+        for file in &self.files {
+            let parquet_metadata =
+                read_or_load_parquet_metadata(file, &self.access_layer, &self.cache_strategy)
+                    .await?;
+            let file_metadata = parquet_metadata.file_metadata();
+            let arrow_schema = parquet_to_arrow_schema(
+                file_metadata.schema_descr(),
+                file_metadata.key_value_metadata(),
+            )
+            .map_err(|e| {
+                InvalidMetaSnafu {
+                    reason: format!(
+                        "Failed to convert parquet metadata to arrow schema, file: {}, error: {e}",
+                        file.file_id()
+                    ),
+                }
+                .build()
+            })?;
+            if arrow_schema.has_json_extension_field() {
+                schemas.push(Arc::new(arrow_schema));
+            }
+        }
+        Ok(schemas)
     }
 }
 

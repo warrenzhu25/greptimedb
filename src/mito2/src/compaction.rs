@@ -1008,6 +1008,10 @@ impl CompactionSstReaderBuilder<'_> {
 
     fn build_scan_input(self) -> Result<ScanInput> {
         let mapper = FlatProjectionMapper::all(&self.metadata)?;
+
+        // ScanInput::collect_parquet_record_batch_schemas()
+        // ScanInput::concretize_json_types()
+
         let mut scan_input = ScanInput::new(self.sst_layer, mapper)
             .with_files(self.inputs.to_vec())
             .with_append_mode(self.append_mode)

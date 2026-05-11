@@ -594,7 +594,7 @@ mod tests {
 
         let writer_props = props_builder.build();
 
-        let write_format = FlatWriteFormat::new(metadata, &FlatSchemaOptions::default());
+        let write_format = FlatWriteFormat::new(metadata.schema.arrow_schema().clone());
         let fields: Vec<_> = write_format
             .arrow_schema()
             .fields()
