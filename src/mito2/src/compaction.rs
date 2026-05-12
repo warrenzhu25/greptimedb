@@ -29,16 +29,25 @@ use std::time::Instant;
 
 use api::v1::region::compact_request;
 use api::v1::region::compact_request::Options;
+use arrow_schema::Schema;
 use common_base::Plugins;
 use common_base::cancellation::CancellationHandle;
 use common_memory_manager::OnExhaustedPolicy;
 use common_meta::key::SchemaMetadataManagerRef;
+use common_recordbatch::recordbatch::maybe_align_json_array_with_schema;
 use common_telemetry::{debug, error, info, warn};
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use common_time::{TimeToLive, Timestamp};
 use datafusion_common::ScalarValue;
 use datafusion_expr::Expr;
+use datatypes::arrow::array::RecordBatch;
+use datatypes::extension::json::is_json_extension_type;
+use datatypes::schema::ext::ArrowSchemaExt;
+use datatypes::types::json_type::JsonNativeType;
+use futures::{StreamExt, TryStreamExt, future};
+use parquet::arrow::parquet_to_arrow_schema;
+use parquet::file::metadata::PageIndexPolicy;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::RegionMetadataRef;
@@ -54,15 +63,17 @@ use crate::compaction::picker::{CompactionTask, PickerOutput, new_picker};
 use crate::compaction::task::CompactionTaskImpl;
 use crate::config::MitoConfig;
 use crate::error::{
-    CompactRegionSnafu, CompactionCancelledSnafu, Error, GetSchemaMetadataSnafu,
-    ManualCompactionOverrideSnafu, RegionClosedSnafu, RegionDroppedSnafu, RegionTruncatedSnafu,
-    RemoteCompactionSnafu, Result, TimeRangePredicateOverflowSnafu, TimeoutSnafu,
+    CompactRegionSnafu, CompactionCancelledSnafu, DataTypeMismatchSnafu, Error,
+    GetSchemaMetadataSnafu, ManualCompactionOverrideSnafu, NewRecordBatchSnafu,
+    ParquetToArrowSchemaSnafu, RecordBatchSnafu, RegionClosedSnafu, RegionDroppedSnafu,
+    RegionTruncatedSnafu, RemoteCompactionSnafu, Result, TimeRangePredicateOverflowSnafu,
+    TimeoutSnafu,
 };
 use crate::metrics::{COMPACTION_STAGE_ELAPSED, INFLIGHT_COMPACTION_COUNT};
-use crate::read::FlatSource;
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::scan_region::{PredicateGroup, ScanInput};
 use crate::read::seq_scan::SeqScan;
+use crate::read::{FlatSource, scan_region};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionControlRef;
 use crate::region::{ManifestContextRef, RegionLeaderState, RegionRoleState};
@@ -72,6 +83,7 @@ use crate::schedule::remote_job_scheduler::{
 };
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::file::{FileHandle, FileMeta, Level};
+use crate::sst::parquet::reader::MetadataCacheMetrics;
 use crate::sst::version::LevelMeta;
 use crate::worker::WorkerListener;
 
@@ -995,19 +1007,63 @@ impl CompactionSstReaderBuilder<'_> {
     /// Build a [FlatSource] that yields Arrow `RecordBatch`s from reading all the input SST files,
     /// for compaction. The schema of the [FlatSource] is unified.
     async fn build_flat_sst_reader(self) -> Result<FlatSource> {
-        let scan_input = self.build_scan_input()?.with_compaction(true);
+        let scan_input = self.build_scan_input().await?.with_compaction(true);
 
         let schema = scan_input.mapper.output_schema();
         let schema = schema.arrow_schema();
 
-        SeqScan::new(scan_input)
+        let stream = SeqScan::new(scan_input)
             .build_flat_reader_for_compaction()
-            .await
-            .map(|stream| FlatSource::new_stream(schema.clone(), stream))
+            .await?
+            .and_then({
+                let schema = schema.clone();
+                let has_json_extension_field = schema.has_json_extension_field();
+                move |record_batch| {
+                    future::ready(if has_json_extension_field {
+                        let (_, columns, _) = record_batch.into_parts();
+                        maybe_align_json_array_with_schema(&schema, columns)
+                            .context(RecordBatchSnafu)
+                            .and_then(|columns| {
+                                RecordBatch::try_new(schema.clone(), columns)
+                                    .context(NewRecordBatchSnafu)
+                            })
+                    } else {
+                        Ok(record_batch)
+                    })
+                }
+            })
+            .boxed();
+        Ok(FlatSource::new_stream(schema.clone(), stream))
     }
 
-    fn build_scan_input(self) -> Result<ScanInput> {
-        let mapper = FlatProjectionMapper::all(&self.metadata)?;
+    async fn build_scan_input(self) -> Result<ScanInput> {
+        let mut mapper = FlatProjectionMapper::all(&self.metadata)?;
+
+        let schema = self.metadata.schema.arrow_schema();
+        if schema.has_json_extension_field() {
+            let mut json_type_hint = schema
+                .fields()
+                .iter()
+                .filter(|&field| is_json_extension_type(field))
+                .map(|field| (field.name().clone(), JsonNativeType::Null))
+                .collect::<HashMap<_, _>>();
+
+            let schemas = self.collect_arrow_schemas_from_parquet().await?;
+            for schema in schemas {
+                for field in schema.fields() {
+                    let Some(merged) = json_type_hint.get_mut(field.name()) else {
+                        continue;
+                    };
+
+                    let json_type = JsonNativeType::try_from(field.data_type())
+                        .context(DataTypeMismatchSnafu)?;
+                    merged.merge(&json_type);
+                }
+            }
+
+            scan_region::concretize_json_types(&mut mapper, &json_type_hint);
+        }
+
         let mut scan_input = ScanInput::new(self.sst_layer, mapper)
             .with_files(self.inputs.to_vec())
             .with_append_mode(self.append_mode)
@@ -1026,6 +1082,38 @@ impl CompactionSstReaderBuilder<'_> {
         }
 
         Ok(scan_input)
+    }
+
+    async fn collect_arrow_schemas_from_parquet(&self) -> Result<Vec<Schema>> {
+        let mut schemas = Vec::with_capacity(self.inputs.len());
+
+        for file_handle in self.inputs {
+            let file_path =
+                file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
+            let file_size = file_handle.meta_ref().file_size;
+            let parquet_metadata = self
+                .sst_layer
+                .read_sst(file_handle.clone())
+                .cache(CacheStrategy::Compaction(self.cache.clone()))
+                .read_parquet_metadata(
+                    &file_path,
+                    file_size,
+                    &mut MetadataCacheMetrics::default(),
+                    PageIndexPolicy::default(),
+                )
+                .await
+                .map(|x| x.0.parquet_metadata())?;
+            let file_metadata = parquet_metadata.file_metadata();
+
+            let schema = parquet_to_arrow_schema(
+                file_metadata.schema_descr(),
+                file_metadata.key_value_metadata(),
+            )
+            .context(ParquetToArrowSchemaSnafu { file: file_path })?;
+
+            schemas.push(schema);
+        }
+        Ok(schemas)
     }
 }
 

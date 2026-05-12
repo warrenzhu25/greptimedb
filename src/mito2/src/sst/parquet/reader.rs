@@ -584,7 +584,7 @@ impl ParquetReaderBuilder {
 
     /// Reads parquet metadata of specific file.
     /// Returns (fused metadata, cache_miss_flag).
-    async fn read_parquet_metadata(
+    pub(crate) async fn read_parquet_metadata(
         &self,
         file_path: &str,
         file_size: u64,

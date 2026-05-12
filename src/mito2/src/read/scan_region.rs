@@ -733,7 +733,7 @@ impl ScanRegion {
     }
 }
 
-fn concretize_json_types(
+pub(crate) fn concretize_json_types(
     mapper: &mut FlatProjectionMapper,
     json_type_hint: &HashMap<String, JsonNativeType>,
 ) {
@@ -751,6 +751,11 @@ fn concretize_json_types(
         let Some(json_type) = json_type_hint.get(&column_schema.name) else {
             continue;
         };
+
+        debug!(
+            "column {} concretized JSON type set to {}",
+            column_schema.name, json_type,
+        );
         column_schema.data_type = ConcreteDataType::from(json_type);
     }
 
