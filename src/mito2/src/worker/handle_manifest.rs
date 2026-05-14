@@ -59,7 +59,7 @@ pub(crate) struct RegionEditQueue {
 }
 
 impl RegionEditQueue {
-    const QUEUE_MAX_LEN: usize = 128;
+    const QUEUE_MAX_LEN: usize = 1024;
 
     fn new(region_id: RegionId) -> Self {
         Self {
