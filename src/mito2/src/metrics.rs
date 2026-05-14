@@ -60,6 +60,24 @@ lazy_static! {
             exponential_buckets(0.01, 10.0, 7).unwrap(),
         )
         .unwrap();
+    /// Time spent by queued region edit requests before they are started by the region worker.
+    pub static ref REGION_EDIT_QUEUE_WAIT_TIME: HistogramVec = register_histogram_vec!(
+            "greptime_mito_region_edit_queue_wait_time",
+            "mito region edit queue wait time",
+            &[WORKER_LABEL],
+            // 0.001 ~ 10000
+            exponential_buckets(0.001, 10.0, 8).unwrap(),
+        )
+        .unwrap();
+    /// Time spent while a region is in the Editing state for region edit requests.
+    pub static ref REGION_EDIT_ELAPSED: HistogramVec = register_histogram_vec!(
+            "greptime_mito_region_edit_elapsed",
+            "mito region edit elapsed time",
+            &[WORKER_LABEL],
+            // 0.001 ~ 10000
+            exponential_buckets(0.001, 10.0, 8).unwrap(),
+        )
+        .unwrap();
 
     // ------ Flush related metrics
     /// Counter of scheduled flush requests.

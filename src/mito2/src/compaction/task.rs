@@ -165,6 +165,7 @@ impl CompactionTaskImpl {
                 sender: expire_delete_sender,
                 edit,
                 result: Ok(()),
+                started_at: std::time::Instant::now(),
                 update_region_state: false,
                 is_staging: false,
             }),

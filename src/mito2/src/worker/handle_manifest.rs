@@ -19,6 +19,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Instant;
 
 use common_telemetry::{info, warn};
 use parquet::file::metadata::PageIndexPolicy;
@@ -34,7 +35,9 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionTruncate,
 };
 use crate::memtable::MemtableBuilderProvider;
-use crate::metrics::WRITE_CACHE_INFLIGHT_DOWNLOAD;
+use crate::metrics::{
+    REGION_EDIT_ELAPSED, REGION_EDIT_QUEUE_WAIT_TIME, WRITE_CACHE_INFLIGHT_DOWNLOAD,
+};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
@@ -55,7 +58,12 @@ pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
 /// Everything is done in the region worker loop.
 pub(crate) struct RegionEditQueue {
     region_id: RegionId,
-    requests: VecDeque<RegionEditRequest>,
+    requests: VecDeque<QueuedRegionEditRequest>,
+}
+
+struct QueuedRegionEditRequest {
+    request: RegionEditRequest,
+    queued_at: Instant,
 }
 
 impl RegionEditQueue {
@@ -78,10 +86,13 @@ impl RegionEditQueue {
             );
             return;
         };
-        self.requests.push_back(request);
+        self.requests.push_back(QueuedRegionEditRequest {
+            request,
+            queued_at: Instant::now(),
+        });
     }
 
-    fn dequeue(&mut self) -> Option<RegionEditRequest> {
+    fn dequeue(&mut self) -> Option<QueuedRegionEditRequest> {
         self.requests.pop_front()
     }
 }
@@ -259,6 +270,7 @@ impl<S> RegionWorkerLoop<S> {
             let _ = sender.send(Err(e));
             return;
         }
+        let started_at = Instant::now();
 
         let request_sender = self.sender.clone();
         let cache_manager = self.cache_manager.clone();
@@ -275,6 +287,7 @@ impl<S> RegionWorkerLoop<S> {
                     sender,
                     edit,
                     result,
+                    started_at,
                     // we always need to restore region state after region edit
                     update_region_state: true,
                     is_staging,
@@ -335,13 +348,21 @@ impl<S> RegionWorkerLoop<S> {
 
             need_compaction
         };
+        if edit_result.update_region_state {
+            REGION_EDIT_ELAPSED
+                .with_label_values(&[&self.id.to_string()])
+                .observe(edit_result.started_at.elapsed().as_secs_f64());
+        }
 
         let _ = edit_result.sender.send(edit_result.result);
 
         if let Some(edit_queue) = self.region_edit_queues.get_mut(&edit_result.region_id)
-            && let Some(request) = edit_queue.dequeue()
+            && let Some(queued) = edit_queue.dequeue()
         {
-            self.handle_region_edit(request);
+            REGION_EDIT_QUEUE_WAIT_TIME
+                .with_label_values(&[&self.id.to_string()])
+                .observe(queued.queued_at.elapsed().as_secs_f64());
+            self.handle_region_edit(queued.request);
         }
 
         if need_compaction {
