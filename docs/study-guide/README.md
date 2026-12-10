@@ -1,3 +1,5 @@
+> **在线阅读**：[单页完整版 Markdown（浏览器直接预览）](greptimedb-study-guide-full.md) · [Kindle EPUB 下载（2:1 等宽字体）](greptimedb-study-guide-zh-CN.epub)
+
 # GreptimeDB 深度解析：原理博客、核心源码导读与术语表
 
 这是一套面向后端工程师、可观测性与时序数据库开发者以及 Rust 系统学习者的 **GreptimeDB 深度研读指南**。全书基于克隆到本地的 GreptimeDB `v1.4.0-alpha.0`（commit `5949d8c`，Rust Edition 2024，77 个 Cargo workspace crate）真实源码编写，每一处架构论断、文件路径、行号与核心代码片段都与仓库源码一一对应。
